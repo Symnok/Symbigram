@@ -88,7 +88,9 @@ public:
         BodyHtmlRole,       // the body as rich text, with every tappable target already anchored
         LinkCountRole,      // how many of them there are
         LinkTargetsRole,    // those targets as plain URLs, in order
-        HasEmojiRole        // the body holds emoji artwork, so it needs RichText
+        HasEmojiRole,       // the body holds emoji artwork, so it needs RichText
+        CommentCountRole,   // channel post with comments open: how many (-1 = not one)
+        ReplyToIdRole       // the message this one replies to (0 = none), to jump to it
     };
 
     MessagesModel(TelegramSession *session, MediaCache *media, QObject *parent = 0);
@@ -157,6 +159,15 @@ public:
     /// Opens one topic of a forum supergroup: its messages (via getReplies) with sending routed
     /// into the topic. topicTitle is shown in the header; the group name becomes the subtitle.
     Q_INVOKABLE void openTopic(const QString &peerKey, int topicId, const QString &topicTitle);
+    /// Opens the comment thread of the channel post in this row. The thread lives in the
+    /// linked discussion group, whose identity the channel's own history does not carry, so
+    /// this asks the server first and the view changes only once the answer arrives.
+    Q_INVOKABLE void openComments(int row);
+    /// True while a comment thread is open over a post we can go back to. The chat's back
+    /// button returns to the post instead of leaving the chat, which is the only way back:
+    /// one MessagesModel shows one chat, so the post is not still sitting on the page stack.
+    Q_INVOKABLE bool canReturn() const { return !m_returnPeerKey.isEmpty(); }
+    Q_INVOKABLE void returnFromComments();
     Q_INVOKABLE void close();
     Q_INVOKABLE void send(const QString &text);
     /// Compose a reply to the message in this row; cancelReply() clears the target.
@@ -179,6 +190,11 @@ public:
     /// on its unread boundary, and what sending a message does first - a sent message has to be
     /// visible, and it can only be appended once the end is actually loaded.
     Q_INVOKABLE void jumpToEnd();
+    /// Shows the message with this id: scrolls to it when it is already loaded, otherwise
+    /// fetches a page around it. Stays in the chat, topic or comment thread it is called
+    /// from - this is what tapping a reply quote does, and the quote always points inside
+    /// the same conversation.
+    Q_INVOKABLE void jumpToMessage(int msgId);
     Q_INVOKABLE void markRead();
     Q_INVOKABLE QVariantMap get(int row) const;
     /// Called by the composer as the text changes: drives the typing notification.
@@ -236,6 +252,9 @@ public:
     int topicId() const { return m_topicId; }
     /// AppController sets this to the user-chosen drive folder; empty = platform default.
     void setDownloadFolder(const QString &dir) { m_downloadFolder = dir; }
+    /// Whether a saved PHOTO goes into the phone's Images folder, where the Gallery shows
+    /// it, instead of the Symbigram folder beside saved documents. Off by default.
+    void setSaveToGallery(bool on) { m_saveToGallery = on; }
 
 signals:
     void chatChanged();
@@ -246,6 +265,9 @@ signals:
     void olderPrepended(int count);
     void newerAppended(int count);
     void sendFailed(const QString &error);
+    /// Scroll to this row: the message asked for was already in the loaded window, so no
+    /// page had to be fetched and initialLoaded will not fire.
+    void jumpToRow(int row);
     void mediaSaved(const QString &path);   // a file was copied out; path is where
     void replyChanged();
     void editChanged();
@@ -254,6 +276,7 @@ signals:
     void forwarded(const QString &toTitle);  // a message was forwarded to this chat
 
 private slots:
+    void onCommentsReady(const TgPeer &channel, int msgId, const TgPeer &group, int rootId);
     void onAudioStreamProgress(int jobId, qint64 received, qint64 total);
     void onAudioStreamFinished(int jobId, const QString &path);
     void onAudioStreamFailed(int jobId, const QString &error);
@@ -329,11 +352,12 @@ private:
     void startVoice(int row);
     bool anyBurning() const;   // any visible message counting down?
     /// The user-visible folder saved files go to (drive-aware on Symbian).
-    static QString downloadDir(bool photo);
+    static QString downloadDir();
     /// Copies a downloaded attachment out to a public, real-named file (external apps - e.g. the
     /// built-in audio player - can't read the app's private cache). unique=true never overwrites
     /// (adds " (n)"); unique=false reuses an identical existing copy. Returns the path, or empty.
     QString exportToPublic(int row, bool unique);
+    QString saveFolderFor(int row) const;
     static QString sanitizeName(const QString &name);
     int rowByKey(const QString &key) const;
     static QString mediaKindName(TgMedia::Kind k);
@@ -379,7 +403,10 @@ private:
     int m_editId;                           // message id being edited (0 = not editing)
     bool m_initialLoad;                     // the next history page is the first one of this chat
     int m_jumpToId;                         // message to position at once that page arrives (0 = none)
+    bool m_saveToGallery;                   // saved photos go to the Images folder
     int m_topicId;                          // forum topic being viewed (0 = whole chat / not a forum)
+    QString m_returnPeerKey;                // the channel to go back to from a comment thread
+    int m_returnMsgId;                      // and the post in it
     QString m_topicTitle;                   // the open topic's title (header)
     int m_previewMode;                      // Image preview: 0 Thumbnail, 1 Full, 2 None
     int m_emojiMode;                        // Enable emojis: 0 Off, 1 private only, 2 everywhere

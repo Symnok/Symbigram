@@ -83,8 +83,10 @@ Item {
             id: bubble
             visible: !model.service
             function w(item) { return item.visible ? item.paintedWidth : 0 }
-            property real textWidth: Math.max(w(bodyLabel), Math.max(w(senderLabel), Math.max(w(fwdLabel), w(replyLabel))))
-            property real innerWidth: Math.max(Math.max(Math.max(textWidth, timeRow.width), reactionsRow.width),
+            function wReply() { return replyBlock.visible ? replyLabel.paintedWidth + platformStyle.paddingSmall : 0 }
+            property real textWidth: Math.max(w(bodyLabel), Math.max(w(senderLabel), Math.max(w(fwdLabel), wReply())))
+            property real innerWidth: Math.max(Math.max(Math.max(textWidth, timeRow.width),
+                                               Math.max(reactionsRow.width, commentsRow.width)),
                                                isPhoto && photo.shownWidth > 0 ? photo.shownWidth : (hasFileRow ? fileRow.width : 0))
             width: Math.min(maxBubbleWidth, innerWidth + 2 * platformStyle.paddingMedium)
             height: inner.height + timeRow.height + 2 * platformStyle.paddingMedium + platformStyle.paddingSmall
@@ -153,15 +155,39 @@ Item {
                         onPressAndHold: root.pressAndHold()
                     }
                 }
-                Label {
-                    id: replyLabel
+                // The quoted message. Tapping it goes to the message itself - a Label alone let
+                // the tap fall through to the bubble's MouseArea, which only ever cared about
+                // photos, so the quote looked tappable and was not.
+                Item {
+                    id: replyBlock
                     visible: model.reply != ""
-                    text: model.reply
-                    font.pixelSize: (platformStyle.fontSizeSmall * root.fontScale)
-                    color: "#b8d8f0"
                     width: parent.width
-                    horizontalAlignment: Text.AlignLeft
-                    elide: Text.ElideRight
+                    height: visible ? replyLabel.height : 0
+                    Rectangle {
+                        // A quote bar, so it reads as a thing you can touch rather than a prefix.
+                        anchors { left: parent.left; top: parent.top; bottom: parent.bottom }
+                        width: 2
+                        color: "#8ec6ff"
+                        opacity: replyTap.pressed ? 1.0 : 0.6
+                    }
+                    Label {
+                        id: replyLabel
+                        text: model.reply
+                        font.pixelSize: (platformStyle.fontSizeSmall * root.fontScale)
+                        color: replyTap.pressed ? "#ffffff" : "#b8d8f0"
+                        anchors { left: parent.left; leftMargin: platformStyle.paddingSmall; right: parent.right }
+                        horizontalAlignment: Text.AlignLeft
+                        elide: Text.ElideRight
+                    }
+                    MouseArea {
+                        id: replyTap
+                        anchors.fill: parent
+                        // A reply whose target id never arrived (an old update form) has nothing
+                        // to jump to; leave the tap to the bubble rather than swallow it.
+                        enabled: model.replyToId !== undefined && model.replyToId > 0
+                        onClicked: chat.jumpToMessage(model.replyToId)
+                        onPressAndHold: root.pressAndHold()
+                    }
                 }
 
                 // -- a photo / sticker shown inline --
@@ -408,6 +434,53 @@ Item {
                                 onPressAndHold: root.pressAndHold()
                             }
                         }
+                    }
+                }
+
+                // -- comments: a channel post whose discussion group is open --
+                //
+                // Shown at 0 as well, because "no comments yet" is still an invitation: the row
+                // is the ONLY way into the thread, the discussion group usually not being in the
+                // chat list at all. Tapping asks the server where the thread lives, so there is a
+                // short pause before the view changes.
+                Item {
+                    id: commentsRow
+                    visible: model.commentCount !== undefined && model.commentCount >= 0
+                    width: visible ? commentsInner.width + 2 * platformStyle.paddingMedium : 0
+                    height: visible ? commentsInner.height + 2 * platformStyle.paddingSmall : 0
+
+                    // No divider line above it: this row is only as wide as its own text, so a
+                    // line anchored to it would stop short of the bubble edge, and one anchored to
+                    // the bubble would be a binding loop - the bubble sizes itself from this row.
+                    Row {
+                        id: commentsInner
+                        anchors { left: parent.left; verticalCenter: parent.verticalCenter }
+                        spacing: platformStyle.paddingSmall
+                        Label {
+                            // Spelled out rather than qsTr("%n comment(s)"): with no translation
+                            // loaded %n keeps the literal "(s)", and "3 comment(s)" is not text to
+                            // put in front of a user.
+                            text: model.commentCount <= 0 ? qsTr("Leave a comment")
+                                  : (model.commentCount == 1 ? qsTr("1 comment")
+                                                             : qsTr("%1 comments").arg(model.commentCount))
+                            font.pixelSize: (platformStyle.fontSizeSmall * root.fontScale)
+                            font.bold: true
+                            color: "#8ec6ff"
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        Label {
+                            // ">" from the font: the phone has no chevron glyph to borrow.
+                            text: ">"
+                            font.pixelSize: (platformStyle.fontSizeSmall * root.fontScale)
+                            color: "#8ec6ff"
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                    }
+                    MouseArea {
+                        anchors.fill: parent
+                        enabled: commentsRow.visible
+                        onClicked: chat.openComments(root.msgIndex)
+                        onPressAndHold: root.pressAndHold()
                     }
                 }
             }

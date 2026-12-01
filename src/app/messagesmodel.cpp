@@ -1,6 +1,8 @@
 // Symbigram - a Telegram client for Symbian Anna/Belle.
 // Copyright (C) 2026 - GPL-3.0-or-later, see LICENSE.
 #include "messagesmodel.h"
+
+#include "savepaths.h"
 #include "emojitext.h"
 
 #include "textsafety.h"
@@ -179,7 +181,9 @@ MessagesModel::MessagesModel(TelegramSession *session, MediaCache *media, QObjec
       m_typingSent(false), m_peerTypingUser(0), m_secretId(0), m_voiceRow(-1), m_pendingPlayRow(-1), m_pendingSaveRow(-1),
       m_audioRow(-1), m_audioBuffer(0), m_audioJobId(0), m_audioOpened(false), m_audioHeadStart(0), m_replyToId(0), m_editId(0),
       m_previewMode(0), m_emojiMode(0), m_emojiPixelSize(20), m_bodyGen(0),
-      m_openInboxMax(0), m_openUnread(0), m_initialLoad(false), m_jumpToId(0), m_topicId(0)
+      m_saveToGallery(false),
+      m_openInboxMax(0), m_openUnread(0), m_initialLoad(false), m_jumpToId(0), m_topicId(0),
+      m_returnMsgId(0)
 {
     QHash<int, QByteArray> roles;
     roles[MsgIdRole] = "msgId";
@@ -188,6 +192,8 @@ MessagesModel::MessagesModel(TelegramSession *session, MediaCache *media, QObjec
     roles[LinkCountRole] = "linkCount";
     roles[LinkTargetsRole] = "linkTargets";
     roles[HasEmojiRole] = "hasEmoji";
+    roles[CommentCountRole] = "commentCount";
+    roles[ReplyToIdRole] = "replyToId";
     roles[NoteRole] = "note";
     roles[OutRole] = "out";
     roles[SenderRole] = "sender";
@@ -237,6 +243,7 @@ MessagesModel::MessagesModel(TelegramSession *session, MediaCache *media, QObjec
     connect(session, SIGNAL(secretMessageReceived(int,qint64,QString,int,bool,int)), this, SLOT(onSecretMessage(int,qint64,QString,int,bool,int)));
     connect(session, SIGNAL(secretMessageExpired(int,qint64)), this, SLOT(onSecretExpired(int,qint64)));
     connect(session, SIGNAL(secretChatsChanged()), this, SLOT(onSecretChatsChanged()));
+    connect(session, SIGNAL(commentsReady(TgPeer,int,TgPeer,int)), this, SLOT(onCommentsReady(TgPeer,int,TgPeer,int)));
 
     m_typingTimer = new QTimer(this);
     m_typingTimer->setSingleShot(true);
@@ -553,6 +560,8 @@ QVariant MessagesModel::data(const QModelIndex &index, int role) const
     case LinkCountRole: ensureBody(r); return r.bodyTargets.size();
     case LinkTargetsRole: ensureBody(r); return r.bodyTargets;
     case HasEmojiRole: ensureBody(r); return r.bodyHasEmoji;
+    case CommentCountRole: return r.m.hasComments() ? r.m.commentCount : -1;
+    case ReplyToIdRole: return r.m.replyToId;
     case NoteRole: return cleanBody(m.note, QList<TgTextLink>(), 0);   // e.g. a poll's "poll: <question>" text
     case OutRole: return m.out;
     case SenderRole: return (m.out || !m_peer.isGroup() || m.service) ? QString() : m_session->peers().userName(m.fromId);
@@ -757,13 +766,19 @@ void MessagesModel::forwardTo(int row, const QString &toPeerKey)
     emit forwarded(m_session->peers().title(to));
 }
 
-QString MessagesModel::downloadDir(bool photo)
+QString MessagesModel::downloadDir()
 {
 #ifdef Q_OS_SYMBIAN
     // QDesktopServices on Symbian can hand back the app's private cage (invisible to the
     // file manager and Gallery), so choose an explicit, user-visible drive instead. Prefer
-    // mass memory / a memory card (E:/F:), then phone memory (C:\Data). Photos go to an
-    // Images folder so the Gallery picks them up.
+    // mass memory / a memory card (E:/F:), then phone memory (C:\Data).
+    //
+    // This used to take a `photo` flag and send photos to an Images folder "so the Gallery picks
+    // them up". That branch could never run - AppController always sets the download folder, so
+    // the fallback this function provides was never reached - and it is not what is wanted
+    // either: a saved photo stays out of the Gallery unless the user asks for it. Where it goes
+    // when they do ask is galleryDirFor()'s business, which works off the folder they chose
+    // rather than guessing a drive again.
     QString drive;
     const char *const cands[] = { "E:", "F:", "C:" };
     for (int i = 0; i < 3; ++i) {
@@ -772,14 +787,22 @@ QString MessagesModel::downloadDir(bool photo)
     }
     if (drive.isEmpty()) drive = QLatin1String("C:");
     QString root = (drive == QLatin1String("C:")) ? QLatin1String("C:/Data") : drive;
-    return photo ? (root + QLatin1String("/Images/Symbigram")) : (root + QLatin1String("/Symbigram"));
+    return root + QLatin1String("/Symbigram");
 #else
-    QString base = photo ? QDesktopServices::storageLocation(QDesktopServices::PicturesLocation)
-                         : QDesktopServices::storageLocation(QDesktopServices::DocumentsLocation);
-    if (base.isEmpty()) base = QDesktopServices::storageLocation(QDesktopServices::DocumentsLocation);
+    QString base = QDesktopServices::storageLocation(QDesktopServices::DocumentsLocation);
     if (base.isEmpty()) base = QDir::homePath();
     return base + QLatin1String("/Symbigram");
 #endif
+}
+
+QString MessagesModel::saveFolderFor(int row) const
+{
+    const QString base = m_downloadFolder.isEmpty() ? downloadDir() : m_downloadFolder;
+    if (row < 0 || row >= m_rows.size()) return base;
+    if (!m_saveToGallery) return base;
+    if (m_rows.at(row).m.media.kind != TgMedia::Photo) return base;   // only pictures belong there
+    const QString gallery = SavePaths::galleryDir(base);
+    return gallery.isEmpty() ? base : gallery;
 }
 
 QString MessagesModel::sanitizeName(const QString &name)
@@ -802,7 +825,7 @@ QString MessagesModel::exportToPublic(int row, bool unique)
     if (row < 0 || row >= m_rows.size()) return QString();
     const Row &r = m_rows.at(row);
     if (r.fullPath.isEmpty()) return QString();
-    QString base = m_downloadFolder.isEmpty() ? downloadDir(r.m.media.kind == TgMedia::Photo) : m_downloadFolder;
+    QString base = saveFolderFor(row);
     // The saved download folder may carry a trailing separator; strip it (and normalise to forward
     // slashes) so we never build a doubled separator like "E:/Symbigram//file.sis". QFile tolerates
     // the double slash, but a native handler - the Software Installer especially - chokes on it and
@@ -830,7 +853,7 @@ void MessagesModel::saveMedia(int row)
     // Not downloaded yet (e.g. a photo whose full size hasn't been fetched): start the full-size
     // download and finish the save automatically when it lands (see onMediaReady).
     if (m_rows.at(row).fullPath.isEmpty()) { m_pendingSaveRow = row; downloadMedia(row); return; }
-    QString base = m_downloadFolder.isEmpty() ? downloadDir(m_rows.at(row).m.media.kind == TgMedia::Photo) : m_downloadFolder;
+    QString base = saveFolderFor(row);
     QString target = exportToPublic(row, true);
     if (!target.isEmpty()) {
         QString shown = QDir::toNativeSeparators(target);
@@ -912,7 +935,7 @@ namespace
 qint64 MessagesModel::scratchBytes(const QString &chosenFolder)
 {
     qint64 total = 0;
-    QStringList dirs = scratchFolders(downloadDir(false), chosenFolder);
+    QStringList dirs = scratchFolders(downloadDir(), chosenFolder);
     for (int i = 0; i < dirs.size(); ++i) {
         QFileInfoList audio = QDir(dirs.at(i) + QLatin1String("/.audio"))
                                   .entryInfoList(QDir::Files | QDir::Hidden | QDir::NoDotAndDotDot);
@@ -928,7 +951,7 @@ qint64 MessagesModel::scratchBytes(const QString &chosenFolder)
 qint64 MessagesModel::clearScratch(const QString &chosenFolder)
 {
     qint64 freed = 0;
-    QStringList dirs = scratchFolders(downloadDir(false), chosenFolder);
+    QStringList dirs = scratchFolders(downloadDir(), chosenFolder);
     for (int i = 0; i < dirs.size(); ++i) {
         // The hand-off folder is created by us and holds nothing but our copies, so it goes whole.
         const QString audioDir = dirs.at(i) + QLatin1String("/.audio");
@@ -955,7 +978,7 @@ QString MessagesModel::audioStreamPath(const TgMedia &m) const
 {
     // A PUBLIC file (the media-player process can't read our private cache) with the real
     // extension, one per track so a replay reuses it.
-    QString dir = downloadDir(false) + QLatin1String("/.audio");
+    QString dir = downloadDir() + QLatin1String("/.audio");
     QDir().mkpath(dir);
     QString ext = m.fileName.section(QLatin1Char('.'), -1).toLower();
     if (ext.isEmpty() || ext.size() > 5) ext = QLatin1String("mp3");
@@ -1132,6 +1155,11 @@ bool MessagesModel::canJoin() const
     // offering a button there would promise something joinChannel cannot do.
     if (m_secretId != 0 || m_peer.kind != TgPeer::Channel) return false;
     if (m_peer.accessHash == 0) return false;
+    // A comment thread is the exception: commenting on a post does not require joining the
+    // discussion group, and the Join button takes the composer's place - so offering it here
+    // would say "join this group to comment", which is not true, and would put a group the
+    // reader never chose into their chat list.
+    if (canReturn()) return false;
     return m_session->peers().info(m_peer).isLeft;
 }
 
@@ -1339,6 +1367,43 @@ void MessagesModel::openTopic(const QString &peerKey, int topicId, const QString
     m_session->loadTopicHistory(m_peer, topicId, 0, HistoryPage);
 }
 
+void MessagesModel::openComments(int row)
+{
+    if (row < 0 || row >= m_rows.size()) return;
+    const TgMessage &m = m_rows.at(row).m;
+    if (!m.hasComments()) return;
+    // Nothing changes here yet. The discussion group's access hash is not in the channel's
+    // history, so where the thread lives is a question for the server; the view switches in
+    // onCommentsReady, and a failure leaves the post on screen with a notice.
+    m_session->openComments(m_peer, m.id);
+}
+
+void MessagesModel::onCommentsReady(const TgPeer &channel, int msgId, const TgPeer &group, int rootId)
+{
+    if (!(channel == m_peer) || group.isNull() || rootId <= 0) return;
+
+    // A comment thread IS a topic: messages.getReplies pages it, replies route into it, and
+    // reading it marks it read, all through the forum-topic path that already exists. The only
+    // differences are the peer it runs against and the way back.
+    const QString back = channel.key();
+    openTopic(group.key(), rootId, tr("Comments"));
+    m_returnPeerKey = back;          // after openTopic: it calls close(), which clears these
+    m_returnMsgId = msgId;
+    // openTopic already emitted this, but with the return point still empty - and canJoin reads
+    // it, so without a second emit the thread would show a Join button that never goes away.
+    emit chatChanged();
+}
+
+void MessagesModel::returnFromComments()
+{
+    if (m_returnPeerKey.isEmpty()) return;
+    const QString key = m_returnPeerKey;
+    const int id = m_returnMsgId;
+    m_returnPeerKey.clear();
+    m_returnMsgId = 0;
+    openAt(key, id);
+}
+
 void MessagesModel::openSecret(int id)
 {
     if (m_secretId == id && !m_rows.isEmpty()) return;
@@ -1394,6 +1459,8 @@ void MessagesModel::close()
     m_pendingNewer = false;
     if (m_replyToId) { m_replyToId = 0; emit replyChanged(); }
     if (m_editId) { m_editId = 0; emit editChanged(); }
+    m_returnPeerKey.clear();
+    m_returnMsgId = 0;
     emit chatChanged();
     emit peerChanged();
     emit countChanged();
@@ -1420,6 +1487,41 @@ void MessagesModel::updateHasNewer()
     if (newer == m_hasNewer) return;
     m_hasNewer = newer;
     emit loadingChanged();
+}
+
+void MessagesModel::jumpToMessage(int msgId)
+{
+    if (msgId <= 0 || m_peer.isNull()) return;
+
+    // Already on screen (or just off it): the usual case, since a reply normally quotes something
+    // a few messages back. No fetch, no reset - just move the view.
+    const int row = rowById(msgId);
+    if (row >= 0) { emit jumpToRow(row); return; }
+
+    // A secret chat numbers its messages locally and has no history on the server to page, so
+    // there is nowhere to jump to and nothing to ask for.
+    if (m_secretId) { emit sendFailed(tr("That message is not loaded.")); return; }
+
+    // Older than the loaded window. Fetch a page centred on it WITHOUT going through openAt(),
+    // which resets the chat: that would drop a forum topic back to the plain stream and lose the
+    // way back out of a comment thread. Only the rows are thrown away here; the peer, the topic
+    // and the return point all stay as they are.
+    beginResetModel();
+    m_rows.clear();
+    endResetModel();
+    m_error.clear();
+    m_loading = true;
+    m_hasOlder = false;
+    m_initialLoad = true;
+    m_hasNewer = false;
+    m_pendingNewer = false;
+    m_jumpToId = msgId;
+    emit countChanged();
+    emit loadingChanged();
+    // A negative add_offset brings in the messages after it too, so the target is not stranded at
+    // the very top of the page with nothing below it.
+    if (m_topicId) m_session->loadTopicHistory(m_peer, m_topicId, msgId, HistoryPage, -(HistoryPage / 2));
+    else m_session->loadHistory(m_peer, msgId, HistoryPage, -(HistoryPage / 2));
 }
 
 void MessagesModel::jumpToEnd()
@@ -1510,7 +1612,12 @@ void MessagesModel::onHistoryLoaded(const TgPeer &peer, const QList<TgMessage> &
         } else if (initial) {
             // First page: go to the linked message if we came from one, else to the first unread.
             int target = -1;
+            const int wanted = m_jumpToId;
             if (m_jumpToId > 0) { target = rowById(m_jumpToId); m_jumpToId = 0; }
+            // Asked for a particular message and the page came back without it: deleted, or never
+            // visible to us. Worth saying, because otherwise the chat silently reloads somewhere
+            // else entirely and the tap looks like it did nothing.
+            if (wanted > 0 && target < 0) emit sendFailed(tr("That message is no longer there."));
             if (target < 0 && m_openUnread > 0 && m_openInboxMax > 0) {
                 for (int i = 0; i < m_rows.size(); ++i) {
                     const TgMessage &mm = m_rows.at(i).m;
@@ -1557,7 +1664,11 @@ void MessagesModel::onMessageReceived(const TgMessage &m)
     // In a forum topic, only show messages that belong to it. The "General" topic (id 1) also
     // catches messages that carry no topic marker at all.
     if (m_topicId) {
-        const bool inTopic = m.topicId == m_topicId || (m_topicId == 1 && m.topicId == 0);
+        // A direct comment on a channel post carries reply_to_msg_id = the thread root and no
+        // reply_to_top_id at all (only a reply to a reply has one), so it arrives with
+        // topicId 0 and would otherwise be dropped from the thread it plainly belongs to.
+        const bool inTopic = m.topicId == m_topicId || (m_topicId == 1 && m.topicId == 0)
+                          || m.replyToId == m_topicId;
         if (!inTopic) return;
     }
     if (rowById(m.id) >= 0) return;

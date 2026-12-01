@@ -91,6 +91,7 @@ namespace
     const char *const KeySoundVolume = "ui/soundVolume";
     const char *const KeyVibrationLength = "ui/vibrationLength";
     const char *const KeyGroupNotifications = "ui/groupNotifications";
+    const char *const KeySaveToGallery = "ui/saveToGallery";
     const char *const KeyImagePreview = "ui/imagePreview";
     const char *const KeyFontSize = "ui/fontSize";
     const char *const KeyEmojiMode = "ui/emojiMode";
@@ -478,6 +479,14 @@ QStringList AppController::popupModeNames() const
 bool AppController::groupNotifications() const { return m_settings.value(QLatin1String(KeyGroupNotifications), true).toBool(); }
 void AppController::setGroupNotifications(bool on) { m_settings.setValue(QLatin1String(KeyGroupNotifications), on); emit settingsChanged(); }
 
+bool AppController::saveToGallery() const { return m_settings.value(QLatin1String(KeySaveToGallery), false).toBool(); }
+void AppController::setSaveToGallery(bool on)
+{
+    m_settings.setValue(QLatin1String(KeySaveToGallery), on);
+    if (m_chat) m_chat->setSaveToGallery(on);
+    emit settingsChanged();
+}
+
 // Image Preview: 0 = Thumbnail (show the blurred placeholder, load a photo on tap), 1 = Full
 // (fetch and show photo previews automatically). Does not change what Save/Open download.
 int AppController::imagePreview() const
@@ -784,7 +793,10 @@ void AppController::applyDownloadFolder()
     QString chosen = custom.isEmpty() ? folderForDrive(letters.at(downloadDriveIndex())) : custom;
     QDir().mkpath(chosen);
     m_downloadPath = chosen;
-    if (m_chat) m_chat->setDownloadFolder(chosen);
+    if (m_chat) {
+        m_chat->setDownloadFolder(chosen);
+        m_chat->setSaveToGallery(saveToGallery());   // the Images folder hangs off this one
+    }
     applyThumbnailFolder();
 }
 

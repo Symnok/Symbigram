@@ -15,6 +15,7 @@
 #include <QSet>
 #include "emojitable.h"
 #include "emojitext.h"
+#include "savepaths.h"
 #include "crypto.h"
 #include "bigint.h"
 #include "dh.h"
@@ -157,6 +158,80 @@ static int selfTest()
     TgMessage m = TgApi::readShortMessage(u, 999);
     check(m.out && m.id == 77 && m.peer.id == 12345 && m.fromId == 999 && m.text == QLatin1String("hi") && !u.has("fwd_from"), "flags and absent fields");
     check(TlSchema::isKnown(Tl::Message) && TlSchema::isKnown(Tl::Updates) && !TlSchema::isKnown(0x12345678), "schema table lookups");
+
+    // -- a channel post's comments --
+    // messageReplies says two different things under one name: on a channel post with comments
+    // open, flags.0 is set and channel_id names the discussion group; on an ordinary group
+    // message it is a bare reply count with no group and so nothing to link to. Only the first
+    // kind earns the link, and getting that wrong either hides the thread or offers a link that
+    // leads nowhere, so both shapes are pinned here.
+    {
+        // messageReplies#83d60fc2 flags replies replies_pts [recent_repliers] [channel_id] ...
+        TlWriter rep;
+        rep.writeConstructor(Tl::MessageReplies).writeInt(1)    // flags.0: comments + channel_id
+           .writeInt(7).writeInt(0).writeLong(Q_INT64_C(555));
+        TlWriter bare;
+        bare.writeConstructor(Tl::MessageReplies).writeInt(0).writeInt(3).writeInt(0);
+
+        // message#7600b9d3 flags flags2 id [from_id] peer_id ... date message ... replies(0.23)
+        TlWriter peer;
+        peer.writeConstructor(Tl::PeerChannel).writeLong(Q_INT64_C(100));
+
+        TlWriter post;
+        post.writeConstructor(Tl::Message).writeInt(1 << 23).writeInt(0).writeInt(42)
+            .writeRaw(peer.toByteArray()).writeInt(1700000000).writeString(QLatin1String("post"))
+            .writeRaw(rep.toByteArray());
+        TlReader pr(post.toByteArray());
+        TgMessage pm = TgApi::readMessage(TlSchema::readObject(pr));
+        check(pm.hasComments() && pm.commentCount == 7 && pm.commentGroupId == Q_INT64_C(555),
+              "a post with comments names the discussion group");
+
+        TlWriter grp;
+        grp.writeConstructor(Tl::Message).writeInt(1 << 23).writeInt(0).writeInt(43)
+           .writeRaw(peer.toByteArray()).writeInt(1700000000).writeString(QLatin1String("msg"))
+           .writeRaw(bare.toByteArray());
+        TlReader gr(grp.toByteArray());
+        TgMessage gm = TgApi::readMessage(TlSchema::readObject(gr));
+        check(!gm.hasComments() && gm.commentCount == -1,
+              "a reply count with no discussion group is not a comments link");
+
+        TlWriter plain;
+        plain.writeConstructor(Tl::Message).writeInt(0).writeInt(0).writeInt(44)
+             .writeRaw(peer.toByteArray()).writeInt(1700000000).writeString(QLatin1String("plain"));
+        TlReader plr(plain.toByteArray());
+        TgMessage plm = TgApi::readMessage(TlSchema::readObject(plr));
+        check(!plm.hasComments() && plm.commentCount == -1, "a post without replies offers nothing");
+
+        // messages.discussionMessage#a6341782 flags messages ... unread_count chats users.
+        // The root message's OWN peer is the discussion group - the channel never appears in it -
+        // which is the whole reason this round trip to the server exists.
+        TlWriter root;      // messageEmpty#90a6ca84 flags id [peer_id] is enough: id and peer only
+        root.writeConstructor(Tl::MessageEmpty).writeInt(1).writeInt(9001)
+            .writeConstructor(Tl::PeerChannel).writeLong(Q_INT64_C(555));
+        TlWriter dm;
+        dm.writeConstructor(Tl::MessagesDiscussionMessage).writeInt(0)
+          .writeConstructor(Tl::Vector).writeInt(1).writeRaw(root.toByteArray())
+          .writeInt(0)                                       // unread_count
+          .writeConstructor(Tl::Vector).writeInt(0)          // chats
+          .writeConstructor(Tl::Vector).writeInt(0);         // users
+        TlReader dmr(dm.toByteArray());
+        TgPeer group;
+        int rootId = 0;
+        const bool found = TgApi::readDiscussionMessage(TlSchema::readObject(dmr), &group, &rootId);
+        check(found && group.kind == TgPeer::Channel && group.id == Q_INT64_C(555) && rootId == 9001,
+              "the thread root names the group to open and the id to page from");
+
+        TlWriter empty;
+        empty.writeConstructor(Tl::MessagesDiscussionMessage).writeInt(0)
+             .writeConstructor(Tl::Vector).writeInt(0).writeInt(0)
+             .writeConstructor(Tl::Vector).writeInt(0)
+             .writeConstructor(Tl::Vector).writeInt(0);
+        TlReader er(empty.toByteArray());
+        TgPeer noGroup;
+        int noRoot = 7;
+        check(!TgApi::readDiscussionMessage(TlSchema::readObject(er), &noGroup, &noRoot),
+              "a thread the server did not send is not opened");
+    }
 
     say(QLatin1String("inflate"));
     // gzip of "hello hello hello hello" made with python gzip (mtime 0)
@@ -592,6 +667,35 @@ static int selfTest()
                 cellsOk = false;
         }
         check(cellsOk, "every picker cell has artwork, a shortcode and a name");
+    }
+
+    say(QLatin1String("save folders"));
+    {
+        // Where a saved PHOTO goes when "Saved photos in Gallery" is on. Images sits BESIDE the
+        // save folder because the phone's own Images folder is a top-level one; getting this
+        // wrong would either bury pictures where the Gallery never looks or nest Images inside
+        // Images on a folder the user picked by hand.
+        check(SavePaths::galleryDir(QLatin1String("E:/Symbigram")) == QLatin1String("E:/Images/Symbigram"),
+              "mass memory: Images beside the save folder");
+        check(SavePaths::galleryDir(QLatin1String("F:/Symbigram")) == QLatin1String("F:/Images/Symbigram"),
+              "memory card: the same");
+        check(SavePaths::galleryDir(QLatin1String("C:/Data/Symbigram")) == QLatin1String("C:/Data/Images/Symbigram"),
+              "phone memory: Images under Data, not at the drive root");
+        check(SavePaths::galleryDir(QLatin1String("E:/Downloads/Telegram")) == QLatin1String("E:/Downloads/Images/Telegram"),
+              "a custom folder keeps its own name");
+        // Trailing separators and native slashes both reach this from the settings store.
+        check(SavePaths::galleryDir(QLatin1String("E:/Symbigram/")) == QLatin1String("E:/Images/Symbigram"),
+              "a trailing slash does not make an empty leaf");
+        check(SavePaths::galleryDir(QString::fromLatin1("E:") + QChar(0x5C) + QLatin1String("Symbigram"))
+              == QLatin1String("E:/Images/Symbigram"), "native separators are accepted");
+        // Already in Images: nest Symbigram, never Images/Images.
+        check(SavePaths::galleryDir(QLatin1String("E:/Images")) == QLatin1String("E:/Images/Symbigram"),
+              "the Images folder itself gets a subfolder");
+        check(SavePaths::galleryDir(QLatin1String("E:/Images/Camera")) == QLatin1String("E:/Images/Camera"),
+              "a folder already inside Images is left where it is");
+        check(SavePaths::galleryDir(QLatin1String("E:")) == QLatin1String("E:/Images/Symbigram"),
+              "a drive root has no parent to sit beside");
+        check(SavePaths::galleryDir(QString()).isEmpty(), "no folder, no answer (the caller falls back)");
     }
 
     say(failures ? QString::fromLatin1("%1 FAILURE(S)").arg(failures) : QLatin1String("all passed"));

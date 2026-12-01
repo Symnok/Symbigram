@@ -59,6 +59,7 @@ class AppController : public QObject
     Q_PROPERTY(int soundVolume READ soundVolume WRITE setSoundVolume NOTIFY settingsChanged)
     Q_PROPERTY(int vibrationLength READ vibrationLength WRITE setVibrationLength NOTIFY settingsChanged)
     Q_PROPERTY(bool groupNotifications READ groupNotifications WRITE setGroupNotifications NOTIFY settingsChanged)
+    Q_PROPERTY(bool saveToGallery READ saveToGallery WRITE setSaveToGallery NOTIFY settingsChanged)
     Q_PROPERTY(int imagePreview READ imagePreview WRITE setImagePreview NOTIFY settingsChanged)
     Q_PROPERTY(int fontSize READ fontSize WRITE setFontSize NOTIFY settingsChanged)
     Q_PROPERTY(int emojiMode READ emojiMode WRITE setEmojiMode NOTIFY settingsChanged)
@@ -137,7 +138,12 @@ public:
     // Any alert channel on (used to gate the intrusive alerts; Pigler fires regardless).
     bool notifications() const { return popupMode() || soundMode() || vibrationMode(); }
     bool groupNotifications() const;
+    /// Whether Save puts a photo in the phone's Images folder, where the Gallery shows it.
+    /// Off by default: a picture from a chat is not something most people want mixed into
+    /// their own camera roll.
+    bool saveToGallery() const;
     void setGroupNotifications(bool on);
+    void setSaveToGallery(bool on);
     int imagePreview() const;                          // 0 = Thumbnail (default), 1 = Full, 2 = None
     void setImagePreview(int mode);
     Q_INVOKABLE QStringList imagePreviewNames() const; // ["Thumbnail", "Full", "None"]

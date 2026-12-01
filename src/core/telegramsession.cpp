@@ -791,6 +791,14 @@ void TelegramSession::loadForumTopics(const TgPeer &peer)
     send(GetForumTopics, TgApi::getForumTopics(r.peer, 0, 0, 0, 100), r);
 }
 
+void TelegramSession::openComments(const TgPeer &channel, int msgId)
+{
+    Request r;
+    r.peer = m_peers.withHash(channel);
+    r.offsetId = msgId;          // carried through so the reply can say which post it answers
+    send(GetDiscussionMessage, TgApi::getDiscussionMessage(r.peer, msgId), r);
+}
+
 void TelegramSession::loadTopicHistory(const TgPeer &peer, int topicId, int offsetId, int count, int addOffset)
 {
     Request r;
@@ -1443,6 +1451,23 @@ void TelegramSession::onRpcResult(quint64 requestId, const QByteArray &result)
         case ReadDiscussion:
             r.readBool();   // Bool result; the badge was already cleared optimistically
             break;
+        case GetDiscussionMessage: {
+            TlObject o = TlSchema::readObject(r);
+            // absorb() first and unconditionally: this response is the only place the discussion
+            // group's access hash ever appears, and without it in the cache the group cannot be
+            // opened even though we now know its id.
+            m_peers.absorb(o);
+            TgPeer group;
+            int rootId = 0;
+            if (TgApi::readDiscussionMessage(o, &group, &rootId))
+                emit commentsReady(req.peer, req.offsetId, m_peers.withHash(group), rootId);
+            else {
+                const QString why = tr("This post has no comment thread.");
+                emit commentsFailed(req.peer, req.offsetId, why);
+                emit notice(why);
+            }
+            break;
+        }
         case BlockUser:
             r.readBool();
             emit notice(tr("User blocked."));
@@ -1733,6 +1758,10 @@ void TelegramSession::onRpcError(quint64 requestId, int code, const QString &typ
         break;
     case GetForumTopics:
         emit forumTopicsLoaded(req.peer, QList<TgForumTopic>());   // empty list ends the loading state
+        break;
+    case GetDiscussionMessage:
+        emit commentsFailed(req.peer, req.offsetId, type);
+        emit notice(tr("Could not open the comments: %1").arg(type));
         break;
     case SendMessage:
         emit messageFailed(req.peer, req.randomId, type);

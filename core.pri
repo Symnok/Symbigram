@@ -28,6 +28,7 @@ HEADERS += \
     $$PWD/src/core/telegramservers.h \
     $$PWD/src/core/dh.h \
     $$PWD/src/core/faketls.h \
+    $$PWD/src/core/savepaths.h \
     $$PWD/src/core/textsafety.h \
     $$PWD/src/core/emojitext.h \
     $$PWD/src/core/emojitable.h \
@@ -60,6 +61,7 @@ SOURCES += \
     $$PWD/src/core/telegramservers.cpp \
     $$PWD/src/core/dh.cpp \
     $$PWD/src/core/faketls.cpp \
+    $$PWD/src/core/savepaths.cpp \
     $$PWD/src/core/textsafety.cpp \
     $$PWD/src/core/emojitext.cpp \
     $$PWD/src/core/mtprototransport.cpp \

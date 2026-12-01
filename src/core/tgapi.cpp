@@ -399,6 +399,36 @@ QByteArray TgApi::getReplies(const TgPeer &peer, int topicId, int offsetId, int 
     return w.toByteArray();
 }
 
+QByteArray TgApi::getDiscussionMessage(const TgPeer &peer, int msgId)
+{
+    // messages.getDiscussionMessage#446972fd peer:InputPeer msg_id:int = messages.DiscussionMessage
+    TlWriter w(48);
+    w.writeConstructor(Tl::MessagesGetDiscussionMessage).writeRaw(inputPeer(peer)).writeInt(msgId);
+    return w.toByteArray();
+}
+
+bool TgApi::readDiscussionMessage(const TlObject &o, TgPeer *group, int *rootId)
+{
+    // messages.discussionMessage#a6341782 flags messages:Vector<Message> ... chats users
+    //
+    // The vector holds the thread's root as it exists in the DISCUSSION GROUP, not in the
+    // channel, so both the peer to open and the id to page from come from the message itself.
+    // (There can be more than one when a post was forwarded into several threads; the first is
+    // the one the server considers the answer.)
+    const QVariantList msgs = o.vec("messages");
+    for (int i = 0; i < msgs.size(); ++i) {
+        const TlObject m = TlSchema::toObject(msgs.at(i));
+        if (!m.has("peer_id")) continue;
+        const TgPeer p = readPeer(m.obj("peer_id"));
+        const int id = m.intOr("id");
+        if (p.isNull() || id <= 0) continue;
+        if (group) *group = p;
+        if (rootId) *rootId = id;
+        return true;
+    }
+    return false;
+}
+
 QByteArray TgApi::readDiscussion(const TgPeer &peer, int topicId, int readMaxId)
 {
     // messages.readDiscussion#f731a9f4 peer msg_id(=topic root) read_max_id
@@ -1129,6 +1159,20 @@ TgMessage TgApi::readMessage(const TlObject &m)
         else if (rt.flag("flags", 3)) t.topicId = t.replyToId;
     }
     if (m.has("reactions")) t.reactions = readReactions(m.obj("reactions"));
+
+    // messageReplies carries two different things under one name. On a channel post with
+    // comments enabled, flags.0 is set and channel_id names the linked discussion group; on an
+    // ordinary group message it is just a reply count with no group, and there is nothing to
+    // link to. Only the first kind gets the comments link, which is why the group id is required
+    // here and not merely recorded.
+    if (m.has("replies")) {
+        const TlObject rep = m.obj("replies");
+        if (rep.flag("flags", 0) && rep.has("channel_id")) {
+            t.commentGroupId = rep.longOr("channel_id");
+            t.commentCount = rep.intOr("replies");   // 0 is legitimate: open, but nobody yet
+            if (t.commentGroupId == 0) t.commentCount = -1;
+        }
+    }
     return t;
 }
 

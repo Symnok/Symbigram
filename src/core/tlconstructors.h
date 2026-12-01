@@ -128,6 +128,13 @@ namespace Tl
     const quint32 MessagesGetReplies = 0x22ddd30c;        // a forum topic's messages (thread)
     const quint32 ForumTopic = 0xfcdad815;                // a topic in messages.forumTopics
     const quint32 MessagesReadDiscussion = 0xf731a9f4;    // mark a forum topic read
+    // A channel post's comments. getDiscussionMessage answers with the SAME thread in the
+    // linked discussion group: its chats/users carry the group's access hash, which the
+    // channel's own history never contains, and its message is the thread root that
+    // messages.getReplies then pages - exactly how a forum topic is read.
+    const quint32 MessagesGetDiscussionMessage = 0x446972fd;
+    const quint32 MessagesDiscussionMessage = 0xa6341782;
+    const quint32 MessageReplies = 0x83d60fc2;            // the comment count on a post
     const quint32 ContactsBlock = 0x2e2e8734;             // block a user
     const quint32 MessagesSendReaction = 0xd30d78d4;      // react to a message
     // A link whose visible text is not the URL (what a channel post uses to hide a link behind

@@ -7,7 +7,7 @@
 
 TEMPLATE = app
 TARGET = Symbigram
-VERSION = 1.0.146
+VERSION = 1.0.149
 
 QT += core gui network declarative
 

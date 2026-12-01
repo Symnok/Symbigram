@@ -112,6 +112,10 @@ public:
     /// getReplies). The topic history arrives through the same historyLoaded signal.
     void loadForumTopics(const TgPeer &peer);
     void loadTopicHistory(const TgPeer &peer, int topicId, int offsetId, int count, int addOffset = 0);
+    /// Asks where a channel post's comments live. commentsReady arrives with the discussion
+    /// group and the thread root, which open exactly like a forum topic; commentsFailed
+    /// arrives instead when the post has no reachable thread.
+    void openComments(const TgPeer &channel, int msgId);
     /// Marks a forum topic read up to maxId (zeroes its unread counter). Fires topicRead at once.
     void markTopicRead(const TgPeer &peer, int topicId, int maxId);
     /// "Mark all as read": a normal chat/channel reads its whole history; a forum reads every topic.
@@ -215,6 +219,10 @@ signals:
     void dialogChanged(const TgPeer &peer);
     void historyLoaded(const TgPeer &peer, const QList<TgMessage> &messages, int offsetId, bool more);
     void forumTopicsLoaded(const TgPeer &peer, const QList<TgForumTopic> &topics);
+    /// Where a channel post's comments turned out to live. The group is already in the peer
+    /// cache with its access hash by the time this fires.
+    void commentsReady(const TgPeer &channel, int msgId, const TgPeer &group, int rootId);
+    void commentsFailed(const TgPeer &channel, int msgId, const QString &reason);
     void topicRead(const TgPeer &peer, int topicId);   // a forum topic's unread was cleared
     void topicMuted(const TgPeer &peer, int topicId, bool muted);
     void messageReactionsChanged(const TgPeer &peer, int msgId, const QList<TgReaction> &reactions);
@@ -281,7 +289,7 @@ private:
         GetDhConfig, RequestEncryption, AcceptEncryption, SendEncrypted, DiscardEncryption,
         ArchivePeer, DeleteChat, MoveFolder,
         SendCode, SignIn, ResendCode, EditMessage, ForwardMessages, SearchPeers,
-        GetForumTopics, GetReplies, ReadDiscussion, BlockUser, SendReaction,
+        GetForumTopics, GetReplies, ReadDiscussion, GetDiscussionMessage, BlockUser, SendReaction,
         JoinChannel, CheckInvite, ImportInvite, LeaveChat
     };
     struct Request

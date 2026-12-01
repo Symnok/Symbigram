@@ -45,7 +45,16 @@ Page {
     }
 
     tools: ToolBarLayout {
-        ToolButton { iconSource: "toolbar-back"; onClicked: { chat.close(); pageStack.pop() } }
+        ToolButton {
+            iconSource: "toolbar-back"
+            // Out of a comment thread, back goes to the post it belongs to rather than out of the
+            // chat: one MessagesModel shows one chat at a time, so the channel is not still
+            // sitting under this page waiting to be uncovered.
+            onClicked: {
+                if (chat.canReturn()) chat.returnFromComments()
+                else { chat.close(); pageStack.pop() }
+            }
+        }
         ToolButton { iconSource: "toolbar-menu"; onClicked: menu.open() }
     }
 
@@ -558,6 +567,15 @@ Page {
         target: chat
         onMessageAppended: if (list.followNew) list.scrollToEnd()
         onOlderPrepended: list.positionViewAtIndex(count, ListView.Beginning)
+        // Tapped a reply quote and the message was already loaded: no page arrives, so
+        // nothing else would move the view. Beginning, not Center, matches where a jumped
+        // page lands, and puts everything said after the quoted message below it.
+        onJumpToRow: {
+            if (row >= 0 && row < list.count) {
+                list.positionViewAtIndex(row, ListView.Beginning)
+                list.followNew = false
+            }
+        }
         onChatChanged: { page.pendingFile = ""; list.scrollToEnd() }
         // First page in: jump to the first unread message, or the end when all is read. Landing on
         // an unread/linked message means the user reads from there, so do not follow new arrivals.

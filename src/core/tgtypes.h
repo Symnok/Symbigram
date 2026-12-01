@@ -129,7 +129,8 @@ struct TgTextLink
 
 struct TgMessage
 {
-    TgMessage() : id(0), date(0), out(false), fromId(0), replyToId(0), topicId(0), viaBot(false), service(false), mentioned(false), editDate(0) {}
+    TgMessage() : id(0), date(0), out(false), fromId(0), replyToId(0), topicId(0), viaBot(false), service(false), mentioned(false), editDate(0),
+                  commentCount(-1), commentGroupId(0) {}
     int id;
     int date;
     bool out;
@@ -147,6 +148,12 @@ struct TgMessage
     QString forwardedFrom;
     QList<TgTextLink> textLinks;   ///< hidden links; plain URLs in the text need no entity
     TgMedia media;
+    /// A channel post whose comments are open: how many there are (0 is a real answer -
+    /// "no comments yet", which still has to offer the link - so -1 means "not a post with
+    /// comments at all"), and the discussion group they live in.
+    int commentCount;
+    qint64 commentGroupId;
+    bool hasComments() const { return commentCount >= 0 && commentGroupId != 0; }
 };
 
 /// A chat in the dialog list.

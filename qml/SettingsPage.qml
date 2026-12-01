@@ -337,6 +337,32 @@ Page {
                 text: qsTr("The app's private store of downloaded photos, avatars and files, plus its own scratch copies. Clearing it just re-downloads on demand. Files you saved or opened yourself are left alone.")
             }
 
+            ListItem {
+                id: galleryItem
+                ListItemText {
+                    anchors { left: galleryItem.paddingItem.left; right: gallerySwitch.left; verticalCenter: parent.verticalCenter }
+                    role: "Title"
+                    text: qsTr("Saved photos in Gallery")
+                    wrapMode: Text.Wrap
+                }
+                Switch {
+                    id: gallerySwitch
+                    anchors { right: galleryItem.paddingItem.right; verticalCenter: parent.verticalCenter }
+                    checked: app.saveToGallery
+                    onCheckedChanged: if (checked != app.saveToGallery) app.saveToGallery = checked
+                }
+                onClicked: gallerySwitch.checked = !gallerySwitch.checked
+            }
+            Label {
+                width: parent.width - 2 * platformStyle.paddingLarge
+                x: platformStyle.paddingLarge
+                wrapMode: Text.Wrap
+                font.pixelSize: platformStyle.fontSizeSmall
+                color: platformStyle.colorNormalMid
+                text: qsTr("Off, a photo you save goes to the Symbigram folder with your other saved files and the app does not put it anywhere the Gallery owns. On, it goes to the phone's Images folder instead, where Gallery and Photos list it alongside your own pictures. Only affects Save - nothing from a chat is ever written out on its own.")
+            }
+            Item { width: 1; height: platformStyle.paddingLarge }
+
             // Read-only, but the path is spelled out: the thumbnails are not part of Clear cache,
             // so anyone who needs the space back has to be able to find the folder and empty it
             // themselves. Where it is follows "Save downloads to" above.

@@ -125,6 +125,11 @@ public:
     static QByteArray getForumTopics(const TgPeer &peer, int offsetDate, int offsetId, int offsetTopic, int limit);
     static QByteArray getReplies(const TgPeer &peer, int topicId, int offsetId, int limit, int addOffset = 0);
     static QByteArray readDiscussion(const TgPeer &peer, int topicId, int readMaxId);
+    /// Asks where a channel post's comments live. The answer names the discussion group
+    /// and the thread root inside it, which is all openTopic()/getReplies() need.
+    static QByteArray getDiscussionMessage(const TgPeer &peer, int msgId);
+    /// Pulls the group and root id out of that answer; false when the server sent neither.
+    static bool readDiscussionMessage(const TlObject &o, TgPeer *group, int *rootId);
     static QByteArray blockUser(const TgPeer &peer);
     /// An empty emoticon removes our reaction.
     static QByteArray sendReaction(const TgPeer &peer, int msgId, const QString &emoticon);
