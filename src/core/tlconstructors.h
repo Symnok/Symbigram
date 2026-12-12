@@ -205,6 +205,14 @@ namespace Tl
     const quint32 MessageMediaGame = 0xfdb19008;
     const quint32 MessageMediaInvoice = 0xf6a548d3;
     const quint32 MessageMediaStory = 0x68cb6283;
+    // Post kinds a channel can use that Telegram's own t.me widget refuses to render, which
+    // is how they were tracked down: without these the message arrived as a bare
+    // "attachment" with nothing in the bubble.
+    const quint32 MessageMediaPaidMedia = 0xa8852491;      // stars_amount, extended_media
+    const quint32 MessageMediaGiveaway = 0xaa073beb;       // a prize draw
+    const quint32 MessageMediaGiveawayResults = 0xceaa3ea1;
+    const quint32 MessageMediaToDo = 0x8a53b014;           // a checklist
+    const quint32 TodoList = 0x49b92a26;                   // flags, title, list
     const quint32 MessageMediaUnsupported = 0x9f84f49e;
     const quint32 Photo = 0xfb197a65;
     const quint32 PhotoEmpty = 0x2331b22d;

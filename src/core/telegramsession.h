@@ -263,6 +263,9 @@ signals:
     void secretMessageFailed(int id, qint64 randomId, const QString &error);
 
 private slots:
+    /// Remembers a clock correction a live session measured, so the next FakeTLS handshake
+    /// does not go out with the raw phone clock. See the .cpp.
+    void rememberClockOffset(int seconds);
     void onConnected();
     void onDisconnected(const QString &reason);
     void onRpcResult(quint64 requestId, const QByteArray &result);

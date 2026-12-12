@@ -14,6 +14,10 @@
 namespace
 {
     const int ConnectTimeoutMs = 25000;
+    // FakeTLS has to pull the proxy's whole fake handshake - 6.6 KB on the proxies tested -
+    // before it can report success, where a plain connection reports as soon as TCP is up. On a
+    // phone's link that is the difference between connecting and timing out on the way.
+    const int FakeTlsTimeoutMs = 45000;
     const int MaxPacket = 16 * 1024 * 1024;
     // SOCKS5 handshake phases.
     enum { SocksNone = 0, SocksMethod, SocksAuth, SocksConnect, SocksReady };
@@ -44,6 +48,7 @@ MtprotoTransport::MtprotoTransport(QObject *parent)
     : QObject(parent), m_tagSent(false), m_open(false), m_useProxy(false), m_socks(SocksNone)
     , m_targetPort(0), m_dcId(0), m_obfuscated(false), m_padded(false)
     , m_fakeTls(false), m_tlsReady(false), m_tlsFirstRecord(true), m_timeOffset(0)
+    , m_connectMs(-1), m_firstByteLogged(false)
 {
     m_socket = new QTcpSocket(this);
     connect(m_socket, SIGNAL(connected()), this, SLOT(onConnected()));
@@ -100,7 +105,10 @@ void MtprotoTransport::connectToHost(const QString &host, int port, int dcId)
     }
     m_useProxy = (m_proxy.type() == QNetworkProxy::Socks5Proxy && !m_proxy.hostName().isEmpty());
     m_socks = SocksNone;
-    m_connectTimer->start();
+    m_connectMs = -1;
+    m_firstByteLogged = false;
+    m_dialClock.start();
+    m_connectTimer->start(m_fakeTls ? FakeTlsTimeoutMs : ConnectTimeoutMs);
     // Connect to the proxy (then tunnel) or straight to the datacenter. The socket keeps no
     // QNetworkProxy of its own - the SOCKS5 handshake is done by hand below.
     if (m_useProxy) m_socket->connectToHost(m_proxy.hostName(), quint16(m_proxy.port()));
@@ -147,6 +155,15 @@ void MtprotoTransport::sendPacket(const QByteArray &payload)
 
 void MtprotoTransport::onConnected()
 {
+    // Both ends of the socket. The far end catches a hostname resolving to a stale address; the
+    // near end catches the thing no log could show so far - WHICH network the phone went out on.
+    // Symbian hands Qt the default access point, which is often the cellular APN even with Wi-Fi
+    // associated, so the phone can be nowhere near the router the user is thinking of.
+    m_connectMs = m_dialClock.elapsed();
+    qWarning("tg: tcp %s:%d -> %s:%d from %s (connect %d ms = one round trip)",
+             m_targetHost.toLatin1().constData(), m_targetPort,
+             m_socket->peerAddress().toString().toLatin1().constData(), m_socket->peerPort(),
+             m_socket->localAddress().toString().toLatin1().constData(), m_connectMs);
     if (m_useProxy) {
         // TCP is up to the proxy; negotiate the tunnel before telling anyone we are connected.
         sendSocksGreeting();
@@ -183,14 +200,76 @@ void MtprotoTransport::sendClientHello()
     const int now = int(QDateTime::currentDateTime().toTime_t()) + m_timeOffset;
     const QByteArray hello = FakeTls::clientHello(m_proxyKey,
                                                   QString::fromUtf8(m_tlsDomain), now, &m_tlsDigest);
+    // Logged because a FakeTLS rejection is silent - the proxy relays instead of answering - so
+    // without the numbers both failures below are indistinguishable from a dead proxy.
+    qWarning("tg: faketls -> %d bytes, t=%d (clock offset %d), sni=%s",
+             hello.size(), now, m_timeOffset, m_tlsDomain.constData());
+    // Kept, not logged: dumped only if the handshake then fails. The hex is the one thing that
+    // settles which end is at fault - the digest can be re-checked against the secret off the
+    // phone - but four lines on every attempt buries the rest of the log.
+    m_tlsHello = hello;
+    m_helloClock.start();
     m_socket->write(hello);
+}
+
+void MtprotoTransport::dumpHello() const
+{
+    const QByteArray hex = m_tlsHello.toHex();
+    for (int i = 0; i < hex.size(); i += 256)
+        qWarning("tg: faketls hello[%04d] %s", i / 2, hex.mid(i, 256).constData());
+}
+
+QString MtprotoTransport::tlsClockNote() const
+{
+    // A FakeTLS proxy authenticates us by an HMAC that carries the time, and it rejects anything
+    // outside a few minutes' window - measured at exactly +/-300 s on the proxies tested. When it
+    // rejects us it does not say so: it quietly relays the socket to the real site named in the
+    // secret, so the two failures below look like a wrong secret and are usually a wrong clock.
+    // Symbian derives UTC from the wall clock AND the configured time zone, so a phone showing
+    // the right time with the wrong zone fails here too - hence printing what we actually sent.
+    const QDateTime utc = QDateTime::currentDateTime().toUTC().addSecs(m_timeOffset);
+    return tr("Check the secret, and the phone's date, time and time zone - the proxy allows "
+              "about five minutes' error and this phone makes it %1 UTC.")
+           .arg(utc.toString(QLatin1String("yyyy-MM-dd hh:mm")));
 }
 
 bool MtprotoTransport::processTlsHandshake()
 {
     const int blob = FakeTls::serverHelloLength(m_inbuf);
     if (blob < 0) {
-        fail(tr("the proxy did not answer with TLS - wrong secret, or not a FakeTLS proxy"));
+        // The shape is wrong, so this is almost certainly the real site the secret names,
+        // answering a relayed connection. Its first bytes say which: 16 03 0x is a genuine
+        // ServerHello, 15 03 0x a TLS alert, anything else is not TLS at all.
+        qWarning("tg: faketls <- NOT the expected shape: %d bytes, starts %s",
+                 m_inbuf.size(), m_inbuf.left(24).toHex().constData());
+        dumpHello();
+        switch (FakeTls::classify(m_inbuf)) {
+        case FakeTls::ReplySsh:
+            // Diagnosed on a real phone: the hello was byte-perfect and the proxy was healthy,
+            // but something between the two answered port 4515 with its own SSH daemon. The same
+            // proxy software on 443 worked at once, and so did Telegram direct on 443. Naming
+            // the port is the advice that actually resolves this; blaming the secret, the clock
+            // or DNS only sends people hunting, as it did here.
+            // Do NOT blame the network as a whole. Measured on one reporter's LAN: an Android
+            // phone on the same subnet, through the same router, sending a byte-identical hello
+            // to the same IP, got the real proxy handshake while the Symbian phone got this SSH
+            // banner. Telling them to check the router sends them somewhere the fault is not.
+            fail(tr("an SSH server answered on %1:%2, not an MTProto proxy. Something is "
+                    "answering this phone's connections to port %2 - other devices on the same "
+                    "network can be unaffected. Try a proxy on port 443.")
+                 .arg(m_targetHost).arg(m_targetPort));
+            break;
+        case FakeTls::ReplyAlert:
+            fail(tr("the proxy refused the handshake. %1").arg(tlsClockNote()));
+            break;
+        case FakeTls::ReplyNotTls:
+            fail(tr("whatever answered on %1:%2 is not an MTProto proxy. Check the server and port.")
+                 .arg(m_targetHost).arg(m_targetPort));
+            break;
+        default:
+            fail(tr("the proxy did not answer as a FakeTLS proxy. %1").arg(tlsClockNote()));
+            break;
+        }
         return false;
     }
     if (blob == 0) return false;                        // still arriving
@@ -199,9 +278,13 @@ bool MtprotoTransport::processTlsHandshake()
     m_inbuf.remove(0, blob);
 
     if (!FakeTls::verifyServerHello(m_proxyKey, m_tlsDigest, response)) {
-        fail(tr("the proxy failed its TLS check - wrong secret, or the phone's clock is off"));
+        qWarning("tg: faketls <- right shape, wrong digest: %d bytes, starts %s",
+                 blob, response.left(24).toHex().constData());
+        dumpHello();
+        fail(tr("the proxy failed its FakeTLS check. %1").arg(tlsClockNote()));
         return false;
     }
+    qWarning("tg: faketls <- accepted, %d byte handshake", blob);
     m_tlsReady = true;
 
     // The application-data record that ends the handshake is filler - random bytes from a real
@@ -417,6 +500,17 @@ void MtprotoTransport::onReadyRead()
         if (!m_open || m_socks != SocksReady) return;   // still negotiating, or it failed
     } else if (m_fakeTls && !m_tlsReady) {
         // Still pretending to do a TLS handshake: these bytes are records, not the stream.
+        if (!m_firstByteLogged) {
+            m_firstByteLogged = true;
+            const int ms = m_helloClock.elapsed();
+            qWarning("tg: faketls <- first byte %d ms after the hello (connect took %d ms)%s",
+                     ms, m_connectMs,
+                     // Only an ABSOLUTE near-zero means the far end spoke without reading us.
+                     // The ratio alone lies: the connect figure includes DNS, so a slow lookup
+                     // made an ordinary one-round-trip reply look instant. Seen in a real log.
+                     (ms < 50 && m_connectMs > 150 && ms * 3 < m_connectMs)
+                         ? " - TOO SOON: the far end did not wait for our hello" : "");
+        }
         m_inbuf.append(m_socket->readAll());
         if (!processTlsHandshake()) return;             // incomplete, or it failed and closed
     } else {

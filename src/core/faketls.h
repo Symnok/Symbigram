@@ -32,6 +32,19 @@ namespace FakeTls
     QByteArray clientHello(const QByteArray &key16, const QString &domain, int unixTime,
                            QByteArray *digest);
 
+    /// What answered on the socket. A FakeTLS proxy never says "no" in a way a user could act
+    /// on: a real one sends a fatal TLS alert, and anything that is not a proxy at all answers
+    /// in its own protocol. Telling those apart is the difference between "fix your clock" and
+    /// "you are not talking to the proxy you think you are".
+    enum Reply {
+        ReplyIncomplete,   ///< too few bytes to judge yet
+        ReplyHandshake,    ///< a TLS handshake record - the proxy, or the site it relayed us to
+        ReplyAlert,        ///< a TLS alert: the proxy refused the handshake
+        ReplySsh,          ///< an SSH server. Wrong host, wrong port, or stale DNS
+        ReplyNotTls        ///< not TLS at all
+    };
+    Reply classify(const QByteArray &received);
+
     /// The length of the server's complete handshake blob - the ServerHello record, the
     /// ChangeCipherSpec and the first application-data record, exactly as received. 0 while it
     /// is still arriving, -1 when it is not a TLS reply at all.

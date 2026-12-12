@@ -109,6 +109,10 @@ namespace
     const char *const KeyProxySecret = "proxy/secret";
     const int ReconnectMinMs = 5000;
     const int ReconnectMaxMs = 60000;
+    // An MTProto proxy is often busy rather than broken: it refuses one connection and takes the
+    // next. Doubling the wait from the first failure punishes exactly the user who has no other
+    // way out, so the first few retries stay at the short delay before the backoff starts.
+    const int ReconnectFastTries = 4;
 
     QStringList &logLines() { static QStringList lines; return lines; }
     AppController *logOwner = 0;
@@ -122,7 +126,7 @@ AppController::AppController(QObject *parent)
       m_settings(QLatin1String("Symbigram"), QLatin1String("Symbigram")),
       m_netMgr(0), m_netSession(0), m_view(0), m_linkMsgId(0), m_pendingProxyMtproto(false),
       m_state(QLatin1String("starting")), m_busy(false), m_wantOnline(false), m_everOnline(false),
-      m_reconnectDelay(ReconnectMinMs), m_checkingPassword(false), m_loginMethod(QLatin1String("qr")), m_codeBusy(false), m_foreground(true)
+      m_reconnectDelay(ReconnectMinMs), m_reconnectTries(0), m_checkingPassword(false), m_loginMethod(QLatin1String("qr")), m_codeBusy(false), m_foreground(true)
 {
     m_session = new TelegramSession(this);
     ClientInfo info;
@@ -984,7 +988,7 @@ void AppController::applyProxy()
     // Reconnect so the change takes effect on a live connection.
     bool wasConnected = m_session->state() != TelegramSession::Disconnected;
     if (wasConnected) m_session->disconnectFromServer();
-    if (m_wantOnline) { m_reconnect->stop(); m_reconnectDelay = ReconnectMinMs; connectSession(); }
+    if (m_wantOnline) { m_reconnect->stop(); m_reconnectDelay = ReconnectMinMs; m_reconnectTries = 0; connectSession(); }
 }
 QString AppController::myName() const { return m_session->selfName(); }
 
@@ -1029,13 +1033,29 @@ void AppController::start()
         continueStart();
         return;
     }
+    // Which bearer we actually took. Symbian hands Qt the DEFAULT access point, which can be
+    // the cellular APN even with Wi-Fi associated - and then the phone is on a different network
+    // from everything else in the house, with the operator free to intercept odd ports. Nothing
+    // else in the log distinguishes a 192.168.x address handed out by a carrier from a home one.
+    qWarning("tg: access point \"%s\" bearer=%s purpose=%d",
+             cfg.name().toLatin1().constData(),
+             cfg.bearerName().toLatin1().constData(), int(cfg.purpose()));
     m_netSession = new QNetworkSession(cfg, this);
     connect(m_netSession, SIGNAL(opened()), this, SLOT(onNetworkOpened()));
     connect(m_netSession, SIGNAL(error(QNetworkSession::SessionError)), this, SLOT(onNetworkError()));
     m_netSession->open();
 }
 
-void AppController::onNetworkOpened() { continueStart(); }
+void AppController::onNetworkOpened()
+{
+    // The configuration the session actually ended up on - roaming can move it after open().
+    if (m_netSession) {
+        const QNetworkConfiguration c = m_netSession->configuration();
+        qWarning("tg: network session open on \"%s\" bearer=%s",
+                 c.name().toLatin1().constData(), c.bearerName().toLatin1().constData());
+    }
+    continueStart();
+}
 
 void AppController::onNetworkError()
 {
@@ -1081,7 +1101,7 @@ void AppController::onSessionState()
     if (m_session->state() == TelegramSession::Online) {
         setBusy(false);
         m_everOnline = true;
-        m_reconnectDelay = ReconnectMinMs;
+        m_reconnectDelay = ReconnectMinMs; m_reconnectTries = 0;
         m_session->setOnline(m_foreground);
     }
     if (m_session->state() == TelegramSession::LoggingIn) setBusy(false);
@@ -1097,7 +1117,8 @@ void AppController::onSessionDisconnected(const QString &reason)
         else m_loginError = tr("Connection failed: %1. Retrying...").arg(reason);
         emit loginChanged();
         m_reconnect->start(m_reconnectDelay);
-        m_reconnectDelay = qMin(m_reconnectDelay * 2, ReconnectMaxMs);
+        if (++m_reconnectTries >= ReconnectFastTries)
+            m_reconnectDelay = qMin(m_reconnectDelay * 2, ReconnectMaxMs);
     }
 }
 
@@ -1125,7 +1146,7 @@ void AppController::onSignedOut(const QString &reason)
     setState(QLatin1String("login"));
     // Straight back to a fresh QR code.
     m_wantOnline = true;
-    m_reconnectDelay = ReconnectMinMs;
+    m_reconnectDelay = ReconnectMinMs; m_reconnectTries = 0;
     m_reconnect->start(500);
 }
 
@@ -1280,7 +1301,7 @@ void AppController::reconnect()
 {
     m_wantOnline = true;
     m_reconnect->stop();
-    m_reconnectDelay = ReconnectMinMs;
+    m_reconnectDelay = ReconnectMinMs; m_reconnectTries = 0;
     if (m_session->state() == TelegramSession::Disconnected) connectSession();
 }
 

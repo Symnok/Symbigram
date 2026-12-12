@@ -17,6 +17,7 @@
 #include "faketls.h"
 
 #include <QAbstractSocket>
+#include <QTime>
 #include <QByteArray>
 #include <QNetworkProxy>
 #include <QObject>
@@ -72,6 +73,10 @@ private:
     void sendClientHello();
     /// Consumes the server's handshake from m_inbuf. Returns false while it is still arriving.
     bool processTlsHandshake();
+    /// The sentence both FakeTLS failures end with: what time we claimed, and why it matters.
+    QString tlsClockNote() const;
+    /// The hello we sent, in hex, when the handshake failed and it is worth checking by hand.
+    void dumpHello() const;
     void sendObfuscatedInit();
     /// Writes into the MTProto stream, encrypting first when obfuscated. SOCKS5 bytes must not
     /// go through here.
@@ -112,6 +117,14 @@ private:
     bool m_tlsFirstRecord;    // our ChangeCipherSpec has not gone out yet
     QByteArray m_tlsDomain;   // the SNI the secret named
     QByteArray m_tlsDigest;   // our ClientHello digest, needed to check the server's reply
+    QByteArray m_tlsHello;    // the hello itself, dumped to the log only if the handshake fails
+    // Timing, to answer one question: does the far end speak before we do? The TCP connect is
+    // one round trip, so if the first reply byte lands far sooner than that after our hello,
+    // the data was already on its way and the far end never looked at what we sent.
+    QTime m_dialClock;
+    QTime m_helloClock;
+    int m_connectMs;
+    bool m_firstByteLogged;
     FakeTls::RecordReader m_tlsReader;
     int m_timeOffset;
 };

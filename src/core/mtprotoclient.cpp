@@ -320,7 +320,12 @@ void MtprotoClient::observeServerTime(qint64 msgId)
     if (serverTime <= 0) return;
     if (qAbs(m_session->driftFrom(serverTime)) < ClockToleranceSec) return;
     m_session->syncTime(serverTime);
-    emit log(QString::fromLatin1("   device clock is %1 s off; compensating").arg(-m_session->timeOffset()));
+    const int offset = m_session->timeOffset();
+    // Tell the transport too: a reconnect in this same run goes through the FakeTLS handshake
+    // again, and that handshake is checked against the proxy's clock before any session exists.
+    m_transport->setTimeOffset(offset);
+    emit log(QString::fromLatin1("   device clock is %1 s off; compensating").arg(-offset));
+    emit clockOffsetLearned(offset);
 }
 
 void MtprotoClient::dispatch(TlReader &r, qint64 msgId, int seqNo)

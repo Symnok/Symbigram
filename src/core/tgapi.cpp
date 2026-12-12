@@ -7,6 +7,7 @@
 
 #include <QDateTime>
 #include <QStringList>
+#include <QtGlobal>
 
 // -- TgPeer -------------------------------------------------------------------------------------------------
 
@@ -948,8 +949,53 @@ QString TgApi::describeMedia(const TlObject &media)
                          : (size >= 1024 ? tr("%1 KB").arg(int(size / 1024)) : tr("%1 B").arg(size));
         return tr("file: %1 (%2)").arg(fileName.isEmpty() ? doc.str("mime_type") : fileName, sizeText);
     }
-    case Tl::MessageMediaUnsupported: return tr("unsupported attachment");
-    default: return tr("attachment");
+    case Tl::MessageMediaPaidMedia: {
+        // A post whose pictures are behind a Stars paywall. The thumbnails come as
+        // messageExtendedMediaPreview until it is bought, which is not something this client can
+        // do, so the price and the count are the whole of what there is to say.
+        const int n = media.vec("extended_media").size();
+        const qint64 stars = media.longOr("stars_amount");
+        if (n > 1) return tr("paid post: %1 items, %2 stars").arg(n).arg(stars);
+        return tr("paid post: %1 stars").arg(stars);
+    }
+    case Tl::MessageMediaGiveaway: {
+        // A prize draw. quantity is how many prizes; months (Premium) or stars says what they
+        // are, and prize_description is the channel's own wording when it set one.
+        const QString extra = media.str("prize_description");
+        const int quantity = media.intOr("quantity");
+        QString what;
+        if (media.has("stars")) what = tr("%1 stars").arg(media.longOr("stars"));
+        else if (media.has("months")) what = tr("%1 months of Premium").arg(media.intOr("months"));
+        else if (!extra.isEmpty()) what = extra;
+        if (what.isEmpty()) return tr("giveaway: %1 prizes").arg(quantity);
+        return tr("giveaway: %1 x %2").arg(quantity).arg(what);
+    }
+    case Tl::MessageMediaGiveawayResults: {
+        const int winners = media.intOr("winners_count");
+        const int unclaimed = media.intOr("unclaimed_count");
+        if (unclaimed > 0) return tr("giveaway results: %1 winners, %2 unclaimed").arg(winners).arg(unclaimed);
+        return tr("giveaway results: %1 winners").arg(winners);
+    }
+    case Tl::MessageMediaToDo: {
+        // A checklist. The title is a TextWithEntities, like a poll's question.
+        const TlObject todo = media.obj("todo");
+        const QString title = todo.obj("title").str("text");
+        const int items = todo.vec("list").size();
+        const int done = media.vec("completions").size();
+        QString head = title.isEmpty() ? tr("checklist") : tr("checklist: %1").arg(title);
+        if (items > 0) head += tr(" (%1 of %2 done)").arg(done).arg(items);
+        return head;
+    }
+    case Tl::MessageMediaUnsupported:
+        // The SERVER sends this when the media is newer than the layer we asked for. Worth
+        // telling apart from the case below, which is media this client simply has no words for.
+        return tr("attachment this version cannot show");
+    default:
+        // Name it in the log. Everything above was added by finding out which constructor was
+        // arriving; without this the next new post kind is another round of guessing from the
+        // outside, and the bubble says the same "attachment" either way.
+        qWarning("tg: unhandled media constructor 0x%08x - shown as \"attachment\"", media.ctor());
+        return tr("attachment");
     }
 }
 

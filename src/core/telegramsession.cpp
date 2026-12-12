@@ -49,6 +49,7 @@ TelegramSession::TelegramSession(QObject *parent)
     connect(m_client, SIGNAL(rpcError(quint64,int,QString)), this, SLOT(onRpcError(quint64,int,QString)));
     connect(m_client, SIGNAL(updateReceived(TlObject)), this, SLOT(onUpdate(TlObject)));
     connect(m_client, SIGNAL(log(QString)), this, SIGNAL(log(QString)));
+    connect(m_client, SIGNAL(clockOffsetLearned(int)), this, SLOT(rememberClockOffset(int)));
 
     m_qrPoll = new QTimer(this);
     m_qrPoll->setInterval(QrPollMs);
@@ -242,6 +243,24 @@ void TelegramSession::setProxy(bool enabled, const QString &host, int port, cons
         }
 }
 
+void TelegramSession::rememberClockOffset(int seconds)
+{
+    // A live session re-bases on the server's clock whenever the phone drifts, and until now that
+    // correction died with the connection: only the one measured when the auth key was first
+    // created was ever saved. That is harmless for MTProto, which re-measures every time, but it
+    // strands FakeTLS proxies. Their handshake carries a timestamp the proxy checks (+/-300 s on
+    // the proxies tested) and it happens BEFORE there is any session to learn from, so a phone
+    // that has drifted since the key was made sends the raw clock, gets quietly relayed to the
+    // real site named in the secret, and can never learn the right time - because learning it
+    // needs the connection that the wrong time is preventing. Saving it breaks the deadlock.
+    if (seconds == m_authKey.timeOffset) return;
+    m_authKey.timeOffset = seconds;
+    for (QHash<int, AuthKey>::iterator it = m_dcKeys.begin(); it != m_dcKeys.end(); ++it)
+        it.value().timeOffset = seconds;
+    emit log(QString::fromLatin1("remembering a clock offset of %1 s for the next handshake").arg(seconds));
+    saveState();
+}
+
 void TelegramSession::disconnectFromServer()
 {
     m_qrPoll->stop();
@@ -268,6 +287,9 @@ void TelegramSession::onConnected()
 
 void TelegramSession::onDisconnected(const QString &reason)
 {
+    // Into the log as well as onto the screen: a proxy that fails one attempt in three is only
+    // diagnosable from the sequence of reasons, and the banner only ever shows the last one.
+    emit log(QString::fromLatin1("disconnected: ") + reason);
     m_qrPoll->stop();
     m_saveTimer->stop();
     saveState();
@@ -434,6 +456,7 @@ void TelegramSession::handleLoginStep(const TgQrLoginStep &step, bool fromMovedD
         connect(m_moved, SIGNAL(rpcResult(quint64,QByteArray)), this, SLOT(onRpcResult(quint64,QByteArray)));
         connect(m_moved, SIGNAL(rpcError(quint64,int,QString)), this, SLOT(onRpcError(quint64,int,QString)));
         connect(m_moved, SIGNAL(log(QString)), this, SIGNAL(log(QString)));
+        connect(m_moved, SIGNAL(clockOffsetLearned(int)), this, SLOT(rememberClockOffset(int)));
         m_moved->setTimeOffset(m_authKey.timeOffset);   // no key yet; borrow the known offset
         m_moved->connectToDc(dialHost(step.dcId), dialPort(), step.dcId);
         break;
@@ -2261,6 +2284,7 @@ MtprotoClient *TelegramSession::clientForDc(int dcId)
     connect(link.client, SIGNAL(rpcResult(quint64,QByteArray)), this, SLOT(onRpcResult(quint64,QByteArray)));
     connect(link.client, SIGNAL(rpcError(quint64,int,QString)), this, SLOT(onRpcError(quint64,int,QString)));
     connect(link.client, SIGNAL(log(QString)), this, SIGNAL(log(QString)));
+    connect(link.client, SIGNAL(clockOffsetLearned(int)), this, SLOT(rememberClockOffset(int)));
     m_dcLinks.insert(dcId, link);
     emit log(QString::fromLatin1("opening dc%1 for files (%2 key)").arg(dcId).arg(m_dcKeys.contains(dcId) ? QLatin1String("stored") : QLatin1String("new")));
     link.client->setTimeOffset(m_authKey.timeOffset);

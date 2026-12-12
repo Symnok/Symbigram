@@ -8,6 +8,8 @@
 //   symbigram-cli selftest                 crypto / TL / inflate / BigInt vectors
 //   symbigram-cli qr <text> [mask]         the QR matrix as lines of 0/1
 //   symbigram-cli srp <password> <params>  the SRP proof for tools/check-srp.py
+//   symbigram-cli proxytest <host> <port> <secret-hex> [dc]
+//                                          full handshake through an MTProto proxy
 //   symbigram-cli run [session.dat]        connect; QR login (qr.png + the tg:// url) if
 //                                          needed; then commands from sgm-cmd.txt in cwd:
 //       dialogs | more | history <n> [count] | send <n|self> <text> | read <n>
@@ -16,9 +18,12 @@
 #include "emojitable.h"
 #include "emojitext.h"
 #include "savepaths.h"
+#include "authkeyhandshake.h"
+#include "mtprototransport.h"
 #include "crypto.h"
 #include "bigint.h"
 #include "dh.h"
+#include "faketls.h"
 #include "inflate.h"
 #include "qrcode.h"
 #include "ogg.h"
@@ -78,6 +83,124 @@ static int selfTest()
     // PBKDF2-HMAC-SHA512("password", "salt", 1, 64) known vector
     check(Crypto::pbkdf2Sha512("password", "salt", 1, 64).toHex() == "867f70cf1ade02cff3752599a3a53dc4af34c7a669815ae5d513554e1c8cf252c02d470a285a0501bad999bfe943c08f050235d7d68b1da55e63f73b60a57fce", "pbkdf2-sha512 (1 iter)");
     check(Crypto::pbkdf2Sha512("password", "salt", 2, 64).toHex() == "e1d9c16aa681708a45f5c7c4e215ceb66e011a2e9f0040713f18aefdb866d53cf76cab2868a39b9f7840edce4fef5a82be67335c77a6068e04112754f27ccf4e", "pbkdf2-sha512 (2 iters)");
+
+    // RFC 4231 cases 1 and 2 for HMAC-SHA256: the FakeTLS proxy handshake is keyed with it, and
+    // it was the one primitive in the crypto layer with no vector behind it.
+    check(Crypto::hmacSha256(QByteArray(20, char(0x0b)), "Hi There").toHex()
+          == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7", "hmac-sha256 rfc4231 #1");
+    check(Crypto::hmacSha256("Jefe", "what do ya want for nothing?").toHex()
+          == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843", "hmac-sha256 rfc4231 #2");
+
+    say(QLatin1String("faketls (ee proxy handshake)"));
+    {
+        // The layout these checks pin down is TDLib's, which is what the proxies are written
+        // against: 517 bytes, a record claiming TLS 1.0 of length 0x0200, a client_hello of
+        // 0x01fc, and the keyed digest at offset 11. A proxy that disagrees relays us to the
+        // real site instead of saying no, so a layout slip would look like a dead proxy.
+        const QByteArray key16 = hex("e9a4f23b1d768c04a8d7f39120ca5b6e");
+        const int when = 1765000000;
+        QByteArray digest;
+        const QByteArray hello = FakeTls::clientHello(key16, QLatin1String("biscotti.yektanet.com"), when, &digest);
+        check(hello.size() == 517, "clientHello is 517 bytes");
+        check(hello.left(5) == hex("1603010200"), "record header 16 03 01 02 00");
+        check(hello.mid(5, 4) == hex("010001fc"), "handshake header 01 00 01 fc");
+        check(hello.mid(11, 32) == digest, "the digest is written at offset 11");
+        check(hello.indexOf(QByteArray("biscotti.yektanet.com")) > 0, "the secret's domain is the SNI");
+
+        // Recompute the way a proxy does: zero the random, HMAC, un-XOR the timestamp.
+        QByteArray zeroed = hello;
+        for (int i = 0; i < 32; ++i) zeroed[11 + i] = '\0';
+        QByteArray mac = Crypto::hmacSha256(key16, zeroed);
+        check(mac.left(28) == digest.left(28), "the proxy recomputes the same first 28 bytes");
+        int stamp = 0;
+        for (int i = 3; i >= 0; --i)
+            stamp = (stamp << 8) | (uchar(mac.at(28 + i)) ^ uchar(digest.at(28 + i)));
+        check(stamp == when, "the timestamp comes back out of bytes 28..32");
+
+        // A reply the way a proxy sends it: ServerHello record, ChangeCipherSpec, filler.
+        QByteArray body = hex("0200007603035a") + QByteArray(110, 'S');
+        QByteArray reply = hex("160303") + QByteArray(1, char((body.size() >> 8) & 0xff))
+                         + QByteArray(1, char(body.size() & 0xff)) + body
+                         + hex("140303000101") + hex("170303") + hex("0010") + QByteArray(16, 'F');
+        for (int i = 0; i < 32; ++i) reply[11 + i] = '\0';
+        const QByteArray theirs = Crypto::hmacSha256(key16, digest + reply);
+        for (int i = 0; i < 32; ++i) reply[11 + i] = theirs.at(i);
+        check(FakeTls::serverHelloLength(reply) == reply.size(), "serverHelloLength spans the whole reply");
+        check(FakeTls::serverHelloLength(reply.left(reply.size() - 1)) == 0, "a short reply is 'still arriving'");
+        check(FakeTls::serverHelloLength(hex("170303000141")) == -1, "a non-handshake reply is rejected");
+        check(FakeTls::verifyServerHello(key16, digest, reply), "verifyServerHello accepts the real reply");
+        QByteArray tampered = reply;
+        tampered[11] = char(uchar(tampered.at(11)) ^ 0x01);
+        check(!FakeTls::verifyServerHello(key16, digest, tampered), "verifyServerHello rejects a flipped bit");
+        check(!FakeTls::verifyServerHello(hex("00000000000000000000000000000000"), digest, reply),
+              "verifyServerHello rejects the wrong secret");
+
+        // Records out, records in. 3000 bytes must split, because TDLib cuts at 2878.
+        const QByteArray payload = QByteArray(3000, 'p');
+        const QByteArray wrapped = FakeTls::wrap(payload, true);
+        check(wrapped.left(6) == hex("140303000101"), "the first record is preceded by ChangeCipherSpec");
+        check(wrapped.mid(6, 3) == hex("170303"), "payload travels as application data");
+        check(wrapped.size() == 6 + 5 + 2878 + 5 + 122, "3000 bytes split at 2878");
+        check(FakeTls::wrap(payload, false).size() == 5 + 2878 + 5 + 122, "no ChangeCipherSpec after the first");
+
+        FakeTls::RecordReader reader;
+        QByteArray got;
+        bool ok = true;
+        for (int off = 0; off < wrapped.size(); off += 97)
+            ok = ok && reader.feed(wrapped.mid(off, 97), &got);
+        check(ok && got == payload, "RecordReader reassembles records split across reads");
+        // Telling apart the ways a connection can fail to be a proxy. The phone log that drove
+        // this showed an OpenSSH banner where the proxy should have been - the hostname had
+        // moved - and the app blamed the secret and the clock for it.
+        check(FakeTls::classify(QByteArray("SSH-2.0-OpenSSH_9.6p1 Ubuntu")) == FakeTls::ReplySsh,
+              "an SSH banner is recognised as an SSH server");
+        check(FakeTls::classify(hex("1503030002022f")) == FakeTls::ReplyAlert,
+              "a fatal TLS alert is the proxy refusing us");
+        check(FakeTls::classify(hex("160303007a020000")) == FakeTls::ReplyHandshake,
+              "a ServerHello record is a TLS handshake");
+        check(FakeTls::classify(hex("48545450")) == FakeTls::ReplyNotTls,
+              "an HTTP reply is not TLS");
+        check(FakeTls::classify(hex("1603")) == FakeTls::ReplyIncomplete,
+              "two bytes are not enough to judge");
+
+        // The hello carries two GREASE extension types, drawn from only sixteen values. They
+        // must never land on the same one: that is the same extension twice, a malformed hello,
+        // and the proxy answers by relaying us to the real site rather than saying no. Parse the
+        // extension list out of a few hundred hellos and insist the types are always distinct.
+        int dupes = 0, parsed = 0;
+        for (int t = 0; t < 400; ++t) {
+            QByteArray d;
+            const QByteArray h = FakeTls::clientHello(key16, QLatin1String("sony.com"), when + t, &d);
+            int pos = 43;                                   // past record, handshake header, version, random
+            if (pos >= h.size()) break;
+            pos += 1 + uchar(h.at(pos));                    // legacy_session_id
+            if (pos + 2 > h.size()) break;
+            pos += 2 + ((uchar(h.at(pos)) << 8) | uchar(h.at(pos + 1)));   // cipher suites
+            if (pos >= h.size()) break;
+            pos += 1 + uchar(h.at(pos));                    // compression methods
+            if (pos + 2 > h.size()) break;
+            const int extEnd = pos + 2 + ((uchar(h.at(pos)) << 8) | uchar(h.at(pos + 1)));
+            pos += 2;
+            QSet<int> seen;
+            bool dup = false;
+            while (pos + 4 <= extEnd && pos + 4 <= h.size()) {
+                const int type = (uchar(h.at(pos)) << 8) | uchar(h.at(pos + 1));
+                const int len = (uchar(h.at(pos + 2)) << 8) | uchar(h.at(pos + 3));
+                if (seen.contains(type)) dup = true;
+                seen.insert(type);
+                pos += 4 + len;
+            }
+            ++parsed;
+            if (pos != extEnd) dup = true;                  // the list did not add up
+            if (dup) ++dupes;
+        }
+        check(parsed == 400, "400 hellos parse as a well-formed extension list");
+        check(dupes == 0, "no hello ever repeats an extension type (the GREASE collision)");
+
+        FakeTls::RecordReader bad;
+        QByteArray sink;
+        check(!bad.feed(hex("990303000101") + QByteArray(1, 'x'), &sink), "RecordReader rejects a junk record type");
+    }
 
     say(QLatin1String("aes"));
     QByteArray key = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
@@ -698,6 +821,68 @@ static int selfTest()
         check(SavePaths::galleryDir(QString()).isEmpty(), "no folder, no answer (the caller falls back)");
     }
 
+    say(QLatin1String("post kinds"));
+    {
+        // The kinds a channel can post that Telegram's own t.me widget refuses to render. Each
+        // used to arrive as a bare "attachment" with nothing in the bubble, so these pin down
+        // that the constructor is recognised AND that its numbers are read from the right fields.
+        TlWriter give;   // messageMediaGiveaway#aa073beb flags channels [countries] [prize_descr] quantity [months] [stars] until_date
+        give.writeConstructor(Tl::MessageMediaGiveaway).writeInt(1 << 4)      // flags.4: months
+            .writeConstructor(Tl::Vector).writeInt(1).writeLong(Q_INT64_C(777))
+            .writeInt(5).writeInt(3).writeInt(1800000000);
+        TlReader gr(give.toByteArray());
+        check(TgApi::describeMedia(TlSchema::readObject(gr)) == QLatin1String("giveaway: 5 x 3 months of Premium"),
+              "a giveaway reads as its prizes");
+
+        TlWriter res;    // messageMediaGiveawayResults#ceaa3ea1
+        res.writeConstructor(Tl::MessageMediaGiveawayResults).writeInt(0)
+           .writeLong(Q_INT64_C(777)).writeInt(900).writeInt(4).writeInt(1)
+           .writeConstructor(Tl::Vector).writeInt(0).writeInt(1800000000);
+        TlReader rr(res.toByteArray());
+        check(TgApi::describeMedia(TlSchema::readObject(rr)) == QLatin1String("giveaway results: 4 winners, 1 unclaimed"),
+              "giveaway results read as winners");
+
+        TlWriter paid;   // messageMediaPaidMedia#a8852491 stars_amount extended_media
+        paid.writeConstructor(Tl::MessageMediaPaidMedia).writeLong(Q_INT64_C(50))
+            .writeConstructor(Tl::Vector).writeInt(0);
+        TlReader pr2(paid.toByteArray());
+        check(TgApi::describeMedia(TlSchema::readObject(pr2)) == QLatin1String("paid post: 50 stars"),
+              "a paid post names its price");
+
+        // messageMediaToDo#8a53b014 flags todo:TodoList [completions]
+        // todoList#49b92a26 flags title:TextWithEntities list:Vector<TodoItem>
+        // todoItem#cba9a52f id:int title:TextWithEntities ; textWithEntities#... text entities
+        const quint32 KTextWithEntities = 0x751f3146;   // textWithEntities, as a poll question uses
+        const quint32 KTodoItem = 0xcba9a52f;
+        TlWriter todo;
+        todo.writeConstructor(Tl::MessageMediaToDo).writeInt(1)              // flags.0: completions
+            .writeConstructor(Tl::TodoList).writeInt(0)
+            .writeConstructor(KTextWithEntities).writeString(QLatin1String("Shopping"))
+            .writeConstructor(Tl::Vector).writeInt(0)                        // title entities
+            .writeConstructor(Tl::Vector).writeInt(2)                        // two items
+            .writeConstructor(KTodoItem).writeInt(1)
+            .writeConstructor(KTextWithEntities).writeString(QLatin1String("wine"))
+            .writeConstructor(Tl::Vector).writeInt(0)
+            .writeConstructor(KTodoItem).writeInt(2)
+            .writeConstructor(KTextWithEntities).writeString(QLatin1String("cheese"))
+            .writeConstructor(Tl::Vector).writeInt(0)
+            .writeConstructor(Tl::Vector).writeInt(0);                       // completions: none
+        TlReader tr2(todo.toByteArray());
+        const QString todoText = TgApi::describeMedia(TlSchema::readObject(tr2));
+        check(todoText == QLatin1String("checklist: Shopping (0 of 2 done)"),
+              "a checklist reads as its title and progress");
+        if (todoText != QLatin1String("checklist: Shopping (0 of 2 done)")) say(QLatin1String("  got: ") + todoText);
+
+        // The server sends messageMediaUnsupported when the media is newer than the layer we
+        // asked for; that is a different story from media this client has no words for, and the
+        // two must not share a message.
+        TlWriter uns;
+        uns.writeConstructor(Tl::MessageMediaUnsupported);
+        TlReader ur(uns.toByteArray());
+        check(TgApi::describeMedia(TlSchema::readObject(ur))
+              == QLatin1String("attachment this version cannot show"), "layer-too-old media says so");
+    }
+
     say(failures ? QString::fromLatin1("%1 FAILURE(S)").arg(failures) : QLatin1String("all passed"));
     return failures ? 1 : 0;
 }
@@ -984,6 +1169,60 @@ private:
     QList<TgMessage> m_lastHistory;
 };
 
+// -- proxy probe ------------------------------------------------------------------------------------------
+//
+// Drives the REAL transport against a real MTProto proxy and runs a full auth-key handshake
+// through it, so a proxy fault can be told apart from a bug here without a phone in hand.
+
+class ProxyProbe : public QObject
+{
+    Q_OBJECT
+public:
+    ProxyProbe(const QString &host, int port, const QByteArray &secret, int dcId)
+        : m_transport(new MtprotoTransport(this)), m_handshake(0)
+    {
+        connect(m_transport, SIGNAL(connected()), this, SLOT(onConnected()));
+        connect(m_transport, SIGNAL(disconnected(QString)), this, SLOT(onGone(QString)));
+        say(QString::fromLatin1("proxy %1:%2  secret %3 bytes (%4)  dc %5")
+            .arg(host).arg(port).arg(secret.size())
+            .arg(secret.isEmpty() ? QLatin1String("none")
+                                  : QLatin1String(secret.left(1).toHex().constData()))
+            .arg(dcId));
+        m_transport->setObfuscation(secret);
+        m_transport->connectToHost(host, port, dcId);
+        QTimer::singleShot(40000, this, SLOT(onTimeout()));
+    }
+
+private slots:
+    void onConnected()
+    {
+        say(QLatin1String("transport up - starting the auth-key handshake"));
+        m_handshake = new AuthKeyHandshake(m_transport, this);
+        connect(m_transport, SIGNAL(packetReceived(QByteArray)), m_handshake, SLOT(onPacket(QByteArray)));
+        connect(m_handshake, SIGNAL(log(QString)), this, SLOT(onLog(QString)));
+        connect(m_handshake, SIGNAL(finished(AuthKey)), this, SLOT(onKey(AuthKey)));
+        connect(m_handshake, SIGNAL(failed(QString)), this, SLOT(onGone(QString)));
+        m_handshake->start();
+    }
+    void onLog(const QString &line) { say(QLatin1String("  ") + line); }
+    void onKey(const AuthKey &key)
+    {
+        say(QString::fromLatin1("OK - auth key created through the proxy, clock off by %1 s")
+            .arg(key.timeOffset));
+        QCoreApplication::exit(0);
+    }
+    void onGone(const QString &why)
+    {
+        say(QLatin1String("FAILED: ") + why);
+        QCoreApplication::exit(1);
+    }
+    void onTimeout() { say(QLatin1String("FAILED: timed out")); QCoreApplication::exit(1); }
+
+private:
+    MtprotoTransport *m_transport;
+    AuthKeyHandshake *m_handshake;
+};
+
 int main(int argc, char *argv[])
 {
     QCoreApplication app(argc, argv);
@@ -1000,7 +1239,20 @@ int main(int argc, char *argv[])
         Harness h(args.value(2, QLatin1String("session.dat")));
         return app.exec();
     }
-    say(QLatin1String("usage: symbigram-cli selftest | qr <text> [mask] | run [session.dat]"));
+    if (cmd == QLatin1String("proxytest")) {
+        const QString host = args.value(2);
+        const int port = args.value(3).toInt();
+        const QByteArray secret = QByteArray::fromHex(args.value(4).toLatin1());
+        const int dcId = args.value(5, QLatin1String("2")).toInt();
+        if (host.isEmpty() || port <= 0) {
+            say(QLatin1String("usage: symbigram-cli proxytest <host> <port> <secret-hex> [dc]"));
+            return 2;
+        }
+        ProxyProbe probe(host, port, secret, dcId);
+        return app.exec();
+    }
+    say(QLatin1String("usage: symbigram-cli selftest | qr <text> [mask] | run [session.dat]\n"
+                      "       symbigram-cli proxytest <host> <port> <secret-hex> [dc]"));
     return 2;
 }
 

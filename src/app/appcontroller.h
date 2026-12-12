@@ -410,6 +410,7 @@ private:
     bool m_wantOnline;
     bool m_everOnline;
     int m_reconnectDelay;
+    int m_reconnectTries;    // consecutive failures, for ReconnectFastTries
     bool m_checkingPassword;
     QString m_loginMethod;    // "qr" (default) or "phone"
     bool m_codeBusy;          // a send-code / sign-in request is in flight

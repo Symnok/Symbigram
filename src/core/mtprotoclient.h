@@ -77,6 +77,10 @@ signals:
     void connected();
     /// The link is gone (transport failure, handshake failure, or close()).
     void disconnected(const QString &reason);
+    /// The live session re-based on server time: the phone's clock is this many seconds slow.
+    /// Worth persisting - a FakeTLS proxy checks the clock before any session exists to learn
+    /// from, so an unsaved correction leaves the next connection with the raw phone clock.
+    void clockOffsetLearned(int seconds);
     /// The TL bytes of a result, gunzipped when the server compressed them.
     void rpcResult(quint64 requestId, const QByteArray &result);
     void rpcError(quint64 requestId, int code, const QString &type);

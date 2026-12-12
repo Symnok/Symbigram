@@ -48,6 +48,15 @@ namespace
         // Two GREASE values used in the same list must differ, or the hello looks wrong.
         if (count >= 4 && out.at(0) == out.at(4)) out[4] = char(uchar(out.at(4)) ^ 0x10);
         if (count >= 4) out[5] = out[4];
+        // The pair that actually matters: values 0 and 4 are the two GREASE EXTENSION TYPES in
+        // the hello below. There are only sixteen GREASE values, so one hello in sixteen used to
+        // carry the same extension type twice - which is a malformed ClientHello. A proxy does
+        // not say so: it quietly relays the socket to the real site named in the secret, and the
+        // failure arrives looking exactly like a wrong secret or a dead proxy.
+        if (count >= 5 && out.at(8) == out.at(0)) {
+            out[8] = char(uchar(out.at(8)) ^ 0x10);
+            out[9] = out[8];
+        }
         return out;
     }
 
@@ -183,6 +192,17 @@ QByteArray FakeTls::clientHello(const QByteArray &key16, const QString &domain, 
 
     if (digest) *digest = mac;
     return hello;
+}
+
+FakeTls::Reply FakeTls::classify(const QByteArray &r)
+{
+    if (r.startsWith("SSH-")) return ReplySsh;
+    if (r.size() < 3) return ReplyIncomplete;
+    const uchar type = uchar(r.at(0));
+    if (type == 0x15) return ReplyAlert;
+    if (type == KHandshake || type == KChangeCipherSpec || type == KApplicationData)
+        return ReplyHandshake;
+    return ReplyNotTls;
 }
 
 int FakeTls::serverHelloLength(const QByteArray &r)
